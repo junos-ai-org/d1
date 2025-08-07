@@ -23,6 +23,7 @@ from trl.trainer.utils import (
 )
 import wandb
 from transformers import AutoTokenizer, AutoModel
+from model.modeling_llada import LLaDAModelLM
 
 tokenizer = AutoTokenizer.from_pretrained('/home/work/jihoon_wombat_storage/MODELS/LLaDA-8B-Instruct', trust_remote_code=False)
 
@@ -481,6 +482,79 @@ class DiffuGRPOTrainer(GRPOTrainer):
             remasking: Remasking strategy. 'low_confidence' or 'random'.
             mask_id: The token id of [MASK] is 126336.
         '''
+        def get_num_transfer_tokens(mask_index, steps):
+            '''
+            In the reverse process, the interval [0, 1] is uniformly discretized into steps intervals.
+            Furthermore, because LLaDA employs a linear noise schedule (as defined in Eq. (8)),
+            the expected number of tokens transitioned at each step should be consistent.
+
+            This function is designed to precompute the number of tokens that need to be transitioned at each step.
+            '''
+            mask_num = mask_index.sum(dim=1, keepdim=True)
+            base = mask_num // steps
+            remainder = mask_num % steps
+
+            num_transfer_tokens = torch.zeros(mask_num.size(0), steps, device=mask_index.device, dtype=torch.int64) + base
+
+            for i in range(mask_num.size(0)):
+                num_transfer_tokens[i, :remainder[i]] += 1
+
+            return num_transfer_tokens
+        def get_transfer_index_dynamic(logits, temperature, remasking, mask_index, x, num_transfer_tokens, factor=1):
+            def add_gumbel_noise(logits, temperature):
+                '''
+                The Gumbel max is a method for sampling categorical distributions.
+                According to arXiv:2409.02908, for MDM, low-precision Gumbel Max improves perplexity score but reduces generation quality.
+                Thus, we use float64.
+                '''
+                if temperature == 0:
+                    return logits
+                logits = logits.to(torch.float64)
+                noise = torch.rand_like(logits, dtype=torch.float64)
+                gumbel_noise = (- torch.log(noise)) ** temperature
+                return logits.exp() / gumbel_noise
+
+                
+            logits_with_noise = add_gumbel_noise(logits, temperature=temperature)
+            x0 = torch.argmax(logits_with_noise, dim=-1)  # b, l
+
+            if remasking == 'low_confidence':
+                p = F.softmax(logits.to(torch.float64), dim=-1)
+                x0_p = torch.gather(p, dim=-1, index=x0.unsqueeze(-1)).squeeze(-1)  # b, l
+            elif remasking == 'random':
+                x0_p = torch.rand(x0.shape, device=x0.device)
+            else:
+                raise NotImplementedError(remasking)
+
+            x0 = torch.where(mask_index, x0, x)
+            confidence = torch.where(mask_index, x0_p, -np.inf)
+            transfer_index = torch.zeros_like(x0, dtype=torch.bool)
+
+            for j in range(confidence.shape[0]):
+                num_to_transfer = mask_index[j].sum().item()
+                if num_to_transfer == 0:
+                    continue
+
+                ns = list(range(1, num_to_transfer + 1))
+                es = [factor / (n + 1) for n in ns]
+                threshs = [1 - e for e in es]
+                threshs[0] = -1
+
+                sorted_conf = torch.sort(confidence[j][mask_index[j]], descending=True)[0]
+
+                top_i = len(threshs)  # fallback
+                for i in range(len(threshs)):
+                    if sorted_conf[i] < threshs[i]:
+                        top_i = i
+                        break
+                if top_i == 0:
+                    top_i = 1  # always transfer at least 1 token
+
+                _, select_index = torch.topk(confidence[j], k=top_i)
+                transfer_index[j, select_index] = True
+
+            return x0, transfer_index
+
 
         B = prompt.shape[0]
         L = prompt.shape[1]
@@ -882,7 +956,7 @@ class DiffuGRPOTrainer(GRPOTrainer):
                 # unintended attention to padding tokens when num_generations is smaller.
                 # As currently we find Llada's modeling file does not handle attention mask. We will address this in future update soon.
                 
-                #original d1
+                # # original d1
                 # batch_prompt_completion_ids = self.generate(
                 #     model=unwrapped_model,
                 #     prompt=batch_prompt_ids,
@@ -895,9 +969,24 @@ class DiffuGRPOTrainer(GRPOTrainer):
                 #     mask_id=self.args.mask_id,
                 # )
 
-                # this is "parallel_factor" decoding of Fast-DLLM. refer to eval.py
-                print("parallel_factor decoding of Fast-DLLM")
-                batch_prompt_completion_ids, nfe = self.generate(
+                # # this is "parallel_factor" decoding of Fast-DLLM. refer to eval.py
+                # print("parallel_factor decoding of Fast-DLLM")
+                # batch_prompt_completion_ids, nfe = self.generate(
+                #     model=unwrapped_model,
+                #     prompt=batch_prompt_ids,
+                #     tokenizer=tokenizer,
+                #     steps=steps, 
+                #     gen_length=gen_length, 
+                #     block_length=block_length, 
+                #     temperature=temperature, 
+                #     cfg_scale=cfg_scale,
+                #     remasking=self.args.remasking, 
+                #     mask_id=self.args.mask_id,
+                #     factor=1.0)
+
+                # this is "dual_parallel_factor" decoding of Fast-DLLM. refer to eval.py
+                print("dual parallel_factor decoding of Fast-DLLM")
+                batch_prompt_completion_ids, nfe = self.generate_with_dual_cache(
                     model=unwrapped_model,
                     prompt=batch_prompt_ids,
                     tokenizer=tokenizer,
@@ -909,6 +998,7 @@ class DiffuGRPOTrainer(GRPOTrainer):
                     remasking=self.args.remasking, 
                     mask_id=self.args.mask_id,
                     factor=1.0)
+
                 
                 prompt_completion_ids_all.append(batch_prompt_completion_ids)
 

@@ -1,6 +1,7 @@
 import torch
 import wandb
 from transformers import AutoTokenizer, AutoModel, BitsAndBytesConfig
+from model.modeling_llada import LLaDAModelLM
 from trl import TrlParser, ModelConfig
 from peft import LoraConfig
 
@@ -77,7 +78,7 @@ def main(grpo_config, model_config):
     )
 
     # Load model and tokenizer
-    model = AutoModel.from_pretrained(
+    model = LLaDAModelLM.from_pretrained(
         grpo_config.model_path,
         trust_remote_code=True,
         torch_dtype=torch.bfloat16,
